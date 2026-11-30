@@ -1,29 +1,38 @@
 #!/usr/bin/env python3
-"""Recommend chrony offset and delay for USB GPS refclocks.
+"""Recommend chrony offset and delay for GPS and PPS refclocks.
 
 Reads chrony's refclocks.log and tracking.log. A refclock sample counts
 only when all of these are true:
 
-- an NTP server is the selected source (not a refclock, and not 0.0.0.0)
-- the tracking offset is under 1 ms, so the local clock already matches NTP
+- the selected source is an NTP server, or a PPS refclock other than the
+  refid being measured
+- the tracking offset is under 1 ms, so the local clock already matches
+  that reference
 - the sample is past the warmup after a chronyd start (default 15 min)
-- the sample is past the settle time after a refclock stopped being the
-  selected source (default 90 s)
+- the sample is past the settle time after the selected reference changes
+  (default 90 s)
+
+Samples of a PPS refclock taken while that PPS refclock is selected are the
+servo residual. They are reported, and they are not turned into an offset.
 
 The raw column is the sample before the refclock offset option. Across a
 steady configuration, the median of cooked minus raw is that configured
-offset. The offset that centers the refclock on the NTP servers is the
+offset. The offset that centers the refclock on the reference is the
 negation of the median raw sample, rounded to 0.1 ms.
 
 delay/2 is the +/- bar chrony uses when it picks a source. It is the chosen
 percentile of the filtered (poll-combined) residuals after the new offset,
-rounded up to the next millisecond. poll, filter, precision, and
-maxdispersion are left as they are: the SHM dispersion column is the
-driver's timestamp noise, and the USB jitter shows up in the residual.
+rounded up to the next millisecond. That floor is for a coarse GPS source.
+A PPS refclock keeps its delay. poll, filter, precision, and maxdispersion
+are left as they are.
 
-The script prints a refclock line. The last lines of the report are those
-lines alone, so they can be pasted into chrony.conf. It does not write
-the file.
+When a PPS refclock locks to a coarse refclock, the report also gives the
+lock margin. Chrony 4.1 and later keeps the pulse when the coarse offset
+and the dispersions add up to less than 0.4 s.
+
+The script prints a refclock line. The last lines of the report are the
+lines whose offset or delay would change, so they can be pasted into
+chrony.conf. It does not write the file.
 """
 
 import argparse
@@ -43,6 +52,10 @@ DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # than this is a real offset change inside one log, and the earlier regime
 # is a different configuration.
 REGIME_STEP = 0.002
+
+# refclock.c PPS_LOCK_LIMIT. Chrony 4.1 and later rejects a locked pulse
+# when |coarse offset| + both dispersions exceeds this many seconds.
+PPS_LOCK_LIMIT = 0.4
 
 
 @dataclass
@@ -101,7 +114,12 @@ def round_half_up(value, places):
 
 
 def fmt_offset(value):
-    return f"{round_half_up(value, 4):.4f}"
+    rounded = round_half_up(value, 4)
+    # A sub-0.05 ms value rounds to zero. Python prints that as -0.0000
+    # when the unrounded value was negative.
+    if rounded == 0:
+        rounded = 0.0
+    return f"{rounded:.4f}"
 
 
 def fmt_delay(value):
@@ -110,6 +128,22 @@ def fmt_delay(value):
 
 def fmt_ms(seconds):
     return f"{seconds * 1000:.2f} ms"
+
+
+def fmt_small(seconds):
+    """Milliseconds down to 0.5 ms, then microseconds, then nanoseconds.
+
+    GPS offsets are decided at 0.1 ms. A PPS residual is often smaller than
+    that, and printing it as 0.00 ms hides the measurement.
+    """
+    if seconds == 0:
+        seconds = 0.0
+    mag = abs(seconds)
+    if mag >= 5e-4:
+        return fmt_ms(seconds)
+    if mag >= 1e-6:
+        return f"{seconds * 1e6:.2f} us"
+    return f"{seconds * 1e9:.0f} ns"
 
 
 def fmt_time(stamp):
@@ -261,10 +295,11 @@ def in_windows(stamp, windows):
 
 
 class Timeline:
-    def __init__(self, tracks, startup_s, settle_s, max_offset):
+    def __init__(self, tracks, startup_s, settle_s, max_offset, pps_refs):
         self.tracks = tracks
         self.times = [tr.t for tr in tracks]
         self.max_offset = max_offset
+        self.pps_refs = pps_refs
         startup = []
         settle = []
         if startup_s > 0:
@@ -273,11 +308,12 @@ class Timeline:
                     startup.append((tr.t, tr.t + timedelta(seconds=startup_s)))
         if settle_s > 0:
             for i, tr in enumerate(tracks[:-1]):
-                # Settle starts when a refclock hands the clock back to NTP.
-                if is_ntp(tr.ref) or is_unspecified(tr.ref):
-                    continue
                 nxt = tracks[i + 1]
-                if is_ntp(nxt.ref):
+                # Settle starts when a refclock hands the clock back to NTP.
+                if is_ntp(nxt.ref) and not is_ntp(tr.ref) and not is_unspecified(tr.ref):
+                    settle.append((nxt.t, nxt.t + timedelta(seconds=settle_s)))
+                # And when a PPS refclock takes over, while the clock is still slewing.
+                if nxt.ref in pps_refs and nxt.ref != tr.ref:
                     settle.append((nxt.t, nxt.t + timedelta(seconds=settle_s)))
         self.startup = merge_windows(startup)
         self.settle = merge_windows(settle)
@@ -292,14 +328,25 @@ class Timeline:
             return None
         return self.tracks[idx]
 
-    def classify(self, stamp):
+    def classify(self, stamp, sample_refid):
         tr = self.covering(stamp)
         if tr is None:
             return "before-tracking", None
         if in_windows(stamp, self.startup):
             return "warmup", tr
-        if not is_ntp(tr.ref):
+        if is_unspecified(tr.ref):
             return "unsynced", tr
+        # A selected PPS refclock is a reference for every other refid.
+        # Its own samples are the servo residual, reported separately.
+        pps_selected = tr.ref in self.pps_refs
+        if not is_ntp(tr.ref) and not pps_selected:
+            return "unsynced", tr
+        if pps_selected and tr.ref == sample_refid:
+            if in_windows(stamp, self.settle):
+                return "settle", tr
+            if abs(tr.offset) >= self.max_offset:
+                return "tracking-offset", tr
+            return "selected", tr
         if in_windows(stamp, self.settle):
             return "settle", tr
         if abs(tr.offset) >= self.max_offset:
@@ -333,14 +380,21 @@ def selection_durations(tracks, log_end):
     return totals
 
 
-def usable_ntp_seconds(tracks, timeline, log_end):
+def usable_reference_seconds(tracks, timeline, log_end):
+    """Time the local clock was already on NTP or on a PPS refclock.
+
+    Returns NTP seconds, PPS seconds, and the NTP root delays in that window.
+    """
     if not tracks:
-        return 0.0, []
+        return 0.0, 0.0, []
     end_bound = max(log_end, tracks[-1].t)
-    usable = 0.0
+    ntp = 0.0
+    pps = 0.0
     root_delays = []
     for i, tr in enumerate(tracks):
-        if not is_ntp(tr.ref) or abs(tr.offset) >= timeline.max_offset:
+        on_ntp = is_ntp(tr.ref)
+        on_pps = tr.ref in timeline.pps_refs
+        if (not on_ntp and not on_pps) or abs(tr.offset) >= timeline.max_offset:
             continue
         nxt = tracks[i + 1].t if i + 1 < len(tracks) else end_bound
         if nxt <= tr.t:
@@ -348,10 +402,14 @@ def usable_ntp_seconds(tracks, timeline, log_end):
         span = (nxt - tr.t).total_seconds()
         blocked = window_overlap(tr.t, nxt, timeline.blocked)
         kept = span - blocked
-        if kept > 0:
-            usable += kept
+        if kept <= 0:
+            continue
+        if on_ntp:
+            ntp += kept
             root_delays.append(tr.root_delay)
-    return usable, root_delays
+        else:
+            pps += kept
+    return ntp, pps, root_delays
 
 
 def current_regime(samples):
@@ -384,12 +442,10 @@ def _refid_key(refid):
     return (1, refid)
 
 
-def is_wanted(refid, explicit, include_pps):
+def is_wanted(refid, explicit):
     if explicit is not None:
         return refid in explicit
-    if refid.upper().startswith("PPS"):
-        return include_pps
-    return refid.upper().startswith("GPS")
+    return True
 
 
 def empty_drops():
@@ -399,42 +455,23 @@ def empty_drops():
         "unsynced": 0,
         "settle": 0,
         "tracking-offset": 0,
+        "selected": 0,
     }
 
 
-def analyze_refid(refid, samples, timeline, args):
-    drops_raw = empty_drops()
-    drops_filt = empty_drops()
-    raw_ok = []
-    filt_ok = []
-    for sample in samples:
-        reason, _track = timeline.classify(sample.t)
-        if sample.filtered:
-            if reason == "ok":
-                filt_ok.append(sample)
-            else:
-                drops_filt[reason] += 1
-        else:
-            if reason == "ok":
-                raw_ok.append(sample)
-            else:
-                drops_raw[reason] += 1
-
-    kept, log_offset, regime_dropped = current_regime(raw_ok)
-    if regime_dropped and kept:
-        start, end = kept[0].t, kept[-1].t
-        filt_ok = [sample for sample in filt_ok if start <= sample.t <= end]
-
-    result = {
+def _blank_result(refid, samples, is_pps):
+    return {
         "refid": refid,
+        "is_pps": is_pps,
+        "hold": False,
         "raw_total": sum(1 for sample in samples if not sample.filtered),
         "filt_total": sum(1 for sample in samples if sample.filtered),
-        "drops_raw": drops_raw,
-        "drops_filt": drops_filt,
-        "regime_dropped": regime_dropped,
-        "log_offset": log_offset,
-        "raw_n": len(kept),
-        "filt_n": len(filt_ok),
+        "drops_raw": empty_drops(),
+        "drops_filt": empty_drops(),
+        "regime_dropped": 0,
+        "log_offset": None,
+        "raw_n": 0,
+        "filt_n": 0,
         "span": 0.0,
         "status": "short",
         "offset": None,
@@ -445,20 +482,130 @@ def analyze_refid(refid, samples, timeline, args):
         "raw_min": None,
         "raw_max": None,
         "levels": [],
+        "ref_counts": {"NTP": 0, "PPS": 0},
+        "self_raw_n": 0,
+        "self_filt_n": 0,
+        "self_span": 0.0,
+        "self_median": None,
+        "self_stdev": None,
+        "self_p99": None,
+        "disp_median": None,
+        "resid_p99": None,
+        "resid_max": None,
+        "pair": None,
     }
+
+
+def _fill_self(result, self_raw, self_filt):
+    result["self_raw_n"] = len(self_raw)
+    result["self_filt_n"] = len(self_filt)
+    if not self_raw:
+        return
+    raws = [sample.raw for sample in self_raw]
+    result["self_span"] = (self_raw[-1].t - self_raw[0].t).total_seconds()
+    result["self_t0"] = self_raw[0].t
+    result["self_t1"] = self_raw[-1].t
+    result["self_median"] = statistics.median(raws)
+    result["disp_median"] = statistics.median(sample.disp for sample in self_raw)
+    if len(raws) >= 2:
+        result["self_stdev"] = statistics.stdev(raws)
+    if self_filt:
+        abs_cooked = [abs(sample.cooked) for sample in self_filt]
+        result["self_p99"] = percentile(abs_cooked, 99)
+
+
+def _finish_hold(result, args):
+    """PPS was the selected source. Report the residual and leave offset alone."""
+    result["hold"] = True
+    result["span"] = result["self_span"]
+    result["t0"] = result.get("self_t0")
+    result["t1"] = result.get("self_t1")
+    long_enough = (
+        result["self_raw_n"] >= args.min_samples
+        and result["self_filt_n"] >= args.min_filtered
+        and result["self_span"] >= args.min_span
+    )
+    result["status"] = "ok" if long_enough else "preliminary"
+
+
+def _long_enough(result, args):
+    return (
+        result["raw_n"] >= args.min_samples
+        and result["filt_n"] >= args.min_filtered
+        and result["span"] >= args.min_span
+    )
+
+
+def analyze_refid(refid, samples, timeline, args):
+    is_pps = refid in timeline.pps_refs
+    result = _blank_result(refid, samples, is_pps)
+    drops_raw = result["drops_raw"]
+    drops_filt = result["drops_filt"]
+    raw_ok = []
+    filt_ok = []
+    self_raw = []
+    self_filt = []
+    for sample in samples:
+        reason, track = timeline.classify(sample.t, sample.refid)
+        if reason == "selected":
+            if sample.filtered:
+                self_filt.append(sample)
+                drops_filt[reason] += 1
+            else:
+                self_raw.append(sample)
+                drops_raw[reason] += 1
+            continue
+        if sample.filtered:
+            if reason == "ok":
+                filt_ok.append(sample)
+            else:
+                drops_filt[reason] += 1
+        elif reason == "ok":
+            raw_ok.append(sample)
+            if track is not None:
+                kind = "PPS" if track.ref in timeline.pps_refs else "NTP"
+                result["ref_counts"][kind] += 1
+        else:
+            drops_raw[reason] += 1
+
+    _fill_self(result, self_raw, self_filt)
+
+    kept, log_offset, regime_dropped = current_regime(raw_ok)
+    result["regime_dropped"] = regime_dropped
+    result["log_offset"] = log_offset
+    if regime_dropped and kept:
+        start, end = kept[0].t, kept[-1].t
+        filt_ok = [sample for sample in filt_ok if start <= sample.t <= end]
+    result["filt_n"] = len(filt_ok)
     if not kept:
+        if is_pps and result["self_raw_n"]:
+            _finish_hold(result, args)
         return result
 
     raws = [sample.raw for sample in kept]
+    result["raw_n"] = len(kept)
     result["span"] = (kept[-1].t - kept[0].t).total_seconds()
     result["t0"] = kept[0].t
     result["t1"] = kept[-1].t
     result["raw_median"] = statistics.median(raws)
     result["raw_min"] = min(raws)
     result["raw_max"] = max(raws)
+    result["disp_median"] = statistics.median(sample.disp for sample in kept)
     if len(raws) >= 2:
         result["raw_stdev"] = statistics.stdev(raws)
     result["offset"] = round_half_up(-result["raw_median"], 4)
+
+    if is_pps:
+        # delay/2 is a selection bar with a 1 ms floor. That floor exists so a
+        # quiet GPS cannot outvote NTP. A PPS refclock is supposed to win, so
+        # its delay is left as configured.
+        if filt_ok and log_offset is not None:
+            shift = result["offset"] - log_offset
+            abs_resid = [abs(sample.cooked + shift) for sample in filt_ok]
+            result["resid_p99"] = percentile(abs_resid, 99)
+            result["resid_max"] = max(abs_resid)
+        result["status"] = "ok" if _long_enough(result, args) else "preliminary"
+        return result
 
     if not filt_ok or log_offset is None:
         result["status"] = "no-filtered"
@@ -480,13 +627,24 @@ def analyze_refid(refid, samples, timeline, args):
     chosen = next(item for item in result["levels"] if item["pct"] == args.cover)
     result["delay"] = chosen["delay"]
     result["half_ms"] = chosen["half_ms"]
-    long_enough = (
-        result["raw_n"] >= args.min_samples
-        and result["filt_n"] >= args.min_filtered
-        and result["span"] >= args.min_span
-    )
-    result["status"] = "ok" if long_enough else "preliminary"
+    result["status"] = "ok" if _long_enough(result, args) else "preliminary"
     return result
+
+
+def pair_raw_deltas(left, right):
+    """Raw difference where both refids logged a sample at the same timestamp."""
+    by_time = {}
+    for sample in right:
+        if sample.raw is None:
+            continue
+        by_time.setdefault(sample.t, []).append(sample.raw)
+    deltas = []
+    for sample in left:
+        if sample.raw is None:
+            continue
+        for raw in by_time.get(sample.t, ()):
+            deltas.append(sample.raw - raw)
+    return deltas
 
 
 def load_refclock_lines(path):
@@ -537,8 +695,12 @@ def replace_option(line, key, rendered):
 
 
 def suggest_line(line, offset, delay):
-    updated = replace_option(line, "offset", fmt_offset(offset))
-    return replace_option(updated, "delay", fmt_delay(delay))
+    updated = line
+    if offset is not None:
+        updated = replace_option(updated, "offset", fmt_offset(offset))
+    if delay is not None:
+        updated = replace_option(updated, "delay", fmt_delay(delay))
+    return updated
 
 
 def option_value(line, key):
@@ -552,6 +714,98 @@ def option_value(line, key):
         return None
 
 
+def line_tokens(line):
+    code, _comment = split_comment(line)
+    return code.split()
+
+
+def line_is_pps(line):
+    tokens = line_tokens(line)
+    if len(tokens) < 2 or tokens[0] != "refclock":
+        return False
+    if tokens[1] == "PPS":
+        return True
+    return "pps" in tokens
+
+
+def line_lock_ref(line):
+    tokens = line_tokens(line)
+    for i, tok in enumerate(tokens[:-1]):
+        if tok == "lock":
+            return tokens[i + 1]
+    return None
+
+
+def line_has_flag(line, flag):
+    return flag in line_tokens(line)
+
+
+def ref_facts(conf_lines, present):
+    """PPS refids, per-refid facts, and which PPS refid locks to which refid.
+
+    A configured line decides the driver. The PPS name prefix is only a
+    fallback for a refid that has samples and no readable refclock line.
+    """
+    facts = {}
+    pps = set()
+    locks = {}
+    for refid in set(present) | set(conf_lines):
+        lines = conf_lines.get(refid, [])
+        if lines:
+            is_pps = any(line_is_pps(line) for line in lines)
+        else:
+            is_pps = refid.upper().startswith("PPS")
+        lock_ref = None
+        precision = None
+        noselect = False
+        for line in lines:
+            if lock_ref is None:
+                lock_ref = line_lock_ref(line)
+            if precision is None:
+                precision = option_value(line, "precision")
+            if line_has_flag(line, "noselect"):
+                noselect = True
+        if is_pps:
+            pps.add(refid)
+        facts[refid] = {
+            "pps": is_pps,
+            "noselect": noselect,
+            "lock_ref": lock_ref,
+            "precision": precision,
+            "lines": lines,
+        }
+        if is_pps and lock_ref:
+            locks.setdefault(lock_ref, []).append(refid)
+    for refids in locks.values():
+        refids.sort()
+    return pps, facts, locks
+
+
+def _configured_offset(lines, fallback):
+    for line in lines:
+        value = option_value(line, "offset")
+        if value is not None:
+            return value
+    if fallback is not None:
+        return fallback
+    return 0.0
+
+
+def _line_would_change(line, offset, delay):
+    changed = False
+    if offset is not None:
+        old = option_value(line, "offset")
+        if old is None:
+            old = 0.0
+        if abs(old - offset) >= 0.0005:
+            changed = True
+    if delay is not None:
+        old = option_value(line, "delay")
+        if old is None or abs(old - delay) >= 0.0005:
+            changed = True
+    return changed
+
+
 def cover_text(pct):
     if pct >= 100:
         return "max"
@@ -559,17 +813,17 @@ def cover_text(pct):
 
 
 def print_report(context, results, args, conf_lines):
-    print("chrony GPS offset")
+    print("chrony refclock offset")
     print(f"log dir: {args.log_dir}")
     if context["files"]:
         print("files: " + ", ".join(context["files"]))
     if context["t0"] is not None:
         print(f"span: {fmt_time(context['t0'])} .. {fmt_time(context['t1'])}")
     print(
-        "filters: NTP selected, "
+        "filters: NTP or PPS selected, "
         f"|tracking offset| < {args.max_offset:g} s, "
         f"warmup {args.startup:g} s after chronyd start, "
-        f"settle {args.settle:g} s after a refclock selection, "
+        f"settle {args.settle:g} s after the selected reference changes, "
         f"cover {cover_text(args.cover)}"
     )
     if context["durations"]:
@@ -580,7 +834,15 @@ def print_report(context, results, args, conf_lines):
             )
         ]
         print("selected: " + ", ".join(pieces))
-    print(f"usable NTP inside the filters: {fmt_dur(context['usable'])}")
+    usable_bits = []
+    if context["usable"] > 0:
+        usable_bits.append(f"NTP {fmt_dur(context['usable'])}")
+    if context["usable_pps"] > 0:
+        usable_bits.append(f"PPS {fmt_dur(context['usable_pps'])}")
+    print(
+        "usable reference inside the filters: "
+        + (", ".join(usable_bits) if usable_bits else "0s")
+    )
     for start, end in context["warmups"]:
         print(f"warmup: {fmt_time(start)} .. {fmt_time(end)}")
     if context["ignored"]:
@@ -596,6 +858,9 @@ def print_report(context, results, args, conf_lines):
 def _print_refid(result, context, conf_lines):
     refid = result["refid"]
     print(refid)
+    info = _ref_info(context, refid)
+    if info.get("lock_ref"):
+        print(f"  locks to: {info['lock_ref']}")
     print(
         f"  raw:      {result['raw_total']} in the log, {result['raw_n']} used"
     )
@@ -609,10 +874,22 @@ def _print_refid(result, context, conf_lines):
             f"  left out {result['regime_dropped']} raw samples from an earlier "
             f"offset (cooked-raw stepped by more than {REGIME_STEP * 1000:.0f} ms)"
         )
+    _print_self(result)
     if result["status"] == "short":
         print("  status: short")
-        print("  no recommendation yet. The clean NTP window has no raw samples.")
+        print("  no recommendation yet. The clean reference window has no raw samples.")
         _print_configured(refid, conf_lines, None, None, False)
+        print()
+        return
+
+    if result.get("hold"):
+        print("  This is the clock following the pulse. The offset option stays as it is.")
+        print("  recommended offset: unchanged")
+        print("  delay: unchanged")
+        print(f"  status: {result['status']}")
+        for line in _notes(result, context):
+            print(f"  note: {line}")
+        _print_configured(refid, conf_lines, None, None, result["status"] == "ok")
         print()
         return
 
@@ -620,14 +897,35 @@ def _print_refid(result, context, conf_lines):
         f"  used:     {fmt_time(result['t0'])} .. {fmt_time(result['t1'])} "
         f"({fmt_dur(result['span'])})"
     )
-    spread = f"stdev {fmt_ms(result['raw_stdev'])}" if result["raw_stdev"] is not None else "stdev n/a"
+    spread = (
+        f"stdev {fmt_small(result['raw_stdev'])}"
+        if result["raw_stdev"] is not None
+        else "stdev n/a"
+    )
     print(
-        f"  raw median {fmt_ms(result['raw_median'])}, {spread}, "
-        f"min {fmt_ms(result['raw_min'])}, max {fmt_ms(result['raw_max'])}"
+        f"  raw median {fmt_small(result['raw_median'])}, {spread}, "
+        f"min {fmt_small(result['raw_min'])}, max {fmt_small(result['raw_max'])}"
     )
     if result["log_offset"] is not None:
         print(f"  log offset (median cooked-raw): {fmt_offset(result['log_offset'])} s")
     print(f"  recommended offset: {fmt_offset(result['offset'])} s")
+
+    if result["is_pps"]:
+        if result["resid_p99"] is not None:
+            print(
+                "  filtered |residual| against the other reference: "
+                f"p99 {fmt_small(result['resid_p99'])}, "
+                f"max {fmt_small(result['resid_max'])}"
+            )
+        print("  delay: unchanged")
+        print(f"  status: {result['status']}")
+        for line in _notes(result, context):
+            print(f"  note: {line}")
+        _print_configured(
+            refid, conf_lines, result["offset"], None, result["status"] == "ok"
+        )
+        print()
+        return
 
     if result["status"] == "no-filtered":
         print("  status: no-filtered")
@@ -636,43 +934,91 @@ def _print_refid(result, context, conf_lines):
         print()
         return
 
+    _print_delay(result)
+    print(f"  status: {result['status']}")
+    for line in _notes(result, context):
+        print(f"  note: {line}")
+    _print_configured(
+        refid,
+        conf_lines,
+        result["offset"],
+        result["delay"],
+        result["status"] == "ok",
+    )
+    print()
+
+
+def _print_self(result):
+    if not result["self_raw_n"]:
+        return
+    print(
+        f"  while selected: {result['self_raw_n']} raw, {result['self_filt_n']} filtered, "
+        f"{fmt_time(result['self_t0'])} .. {fmt_time(result['self_t1'])} "
+        f"({fmt_dur(result['self_span'])})"
+    )
+    bits = f"median raw {fmt_small(result['self_median'])}"
+    if result["self_stdev"] is not None:
+        bits += f", stdev {fmt_small(result['self_stdev'])}"
+    if result["self_p99"] is not None:
+        bits += f", filtered |residual| p99 {fmt_small(result['self_p99'])}"
+    print(f"                 {bits}")
+
+
+def _print_delay(result):
     same_delay = len({item["delay"] for item in result["levels"]}) == 1
     if same_delay:
         item = next(level for level in result["levels"] if level["pct"] == result_cover(result))
         bits = ", ".join(
-            f"{cover_text(level['pct'])} {fmt_ms(level['level'])}" for level in result["levels"]
+            f"{cover_text(level['pct'])} {fmt_small(level['level'])}"
+            for level in result["levels"]
         )
         print(
             f"  filtered |residual|: {bits} -> delay {fmt_delay(item['delay'])} "
             f"(+/- {item['half_ms']} ms)"
         )
-    else:
-        print("  filtered |residual|:")
-        for level in result["levels"]:
-            mark = "  [recommended]" if level["pct"] == result_cover(result) else ""
-            print(
-                f"    {cover_text(level['pct']):<4} {fmt_ms(level['level']):>10} "
-                f"-> delay {fmt_delay(level['delay'])} (+/- {level['half_ms']} ms){mark}"
-            )
-    print(f"  status: {result['status']}")
-    for line in _notes(result, context):
-        print(f"  note: {line}")
-    _print_configured(
-        refid, conf_lines, result["offset"], result["delay"], result["status"] == "ok"
-    )
-    print()
+        return
+    print("  filtered |residual|:")
+    for level in result["levels"]:
+        mark = "  [recommended]" if level["pct"] == result_cover(result) else ""
+        print(
+            f"    {cover_text(level['pct']):<4} {fmt_small(level['level']):>12} "
+            f"-> delay {fmt_delay(level['delay'])} (+/- {level['half_ms']} ms){mark}"
+        )
+
+
+def paste_delay(line, delay):
+    """A noselect line with no delay keeps it that way.
+
+    delay is a source-selection bar. noselect already keeps the source out
+    of selection, so an unset delay is left unset. The report still prints
+    the bar.
+    """
+    if delay is None:
+        return None
+    if line_has_flag(line, "noselect") and option_value(line, "delay") is None:
+        return None
+    return delay
 
 
 def conf_text(results, conf_lines):
-    """Refclock lines with the recommended offset and delay filled in."""
+    """Refclock lines with the recommended offset and delay filled in.
+
+    A PPS line is included only when its offset would change. Its delay is
+    left alone, so an unchanged PPS line stays out of the paste block.
+    """
     lines = []
     for result in results:
         offset = result["offset"]
         delay = result["delay"]
-        if offset is None or delay is None:
+        if offset is None and delay is None:
             continue
         for line in conf_lines.get(result["refid"], []):
-            lines.append(suggest_line(line, offset, delay).strip())
+            use_delay = paste_delay(line, delay)
+            if (offset is None or use_delay is None) and not _line_would_change(
+                line, offset, use_delay
+            ):
+                continue
+            lines.append(suggest_line(line, offset, use_delay).strip())
     return lines
 
 
@@ -685,20 +1031,56 @@ def _drop_text(drops):
         "left out: "
         f"warmup {drops['warmup']}, unsynced {drops['unsynced']}, "
         f"settle {drops['settle']}, tracking-offset {drops['tracking-offset']}, "
-        f"before-tracking {drops['before-tracking']}"
+        f"before-tracking {drops['before-tracking']}, "
+        f"selected {drops['selected']}"
     )
+
+
+def _ref_info(context, refid):
+    return context.get("refinfo", {}).get(refid, {})
+
+
+def _window_counts(result):
+    if result.get("hold"):
+        return result["self_span"], result["self_raw_n"], result["self_filt_n"]
+    return result["span"], result["raw_n"], result["filt_n"]
 
 
 def _notes(result, context):
     notes = []
+    info = _ref_info(context, result["refid"])
+    counts = result["ref_counts"]
+    if counts["PPS"] and not counts["NTP"]:
+        notes.append("The clean samples were taken while PPS was the selected source.")
+    elif counts["PPS"] and counts["NTP"]:
+        notes.append(
+            f"Clean raw samples: {counts['PPS']} while PPS was selected, "
+            f"{counts['NTP']} while an NTP server was selected."
+        )
     selected = context["durations"].get(result["refid"], 0.0)
-    if selected >= 60:
+    if selected >= 60 and not result.get("hold"):
         notes.append(
             f"{result['refid']} was the selected source for {fmt_dur(selected)}. "
             "Those samples are left out of this estimate."
         )
+    pair = _pair_note(result, info)
+    if pair:
+        notes.append(pair)
+    lock = _lock_note(result, context)
+    if lock:
+        notes.append(lock)
+    if result["is_pps"] and result["offset"] is not None and _pps_offset_moves(result, info):
+        notes.append(
+            "This offset is measured against the other reference in the clean window. "
+            "It moves the PPS pulse toward that reference."
+        )
     root = context["root_delay"]
-    if root is not None and result["half_ms"] is not None:
+    if (
+        not info.get("noselect")
+        and counts["NTP"]
+        and root is not None
+        and result["half_ms"] is not None
+    ):
         # A refclock's selection distance is about delay/2. An NTP source's
         # distance includes about half of its root delay, plus its own delay.
         half = result["half_ms"] / 1000.0
@@ -715,6 +1097,26 @@ def _notes(result, context):
                 f"root delay in this window ({fmt_ms(root)}). A quiet stretch "
                 "can make this refclock the selected source." + wider
             )
+    if info.get("noselect") and result["delay"] is not None:
+        notes.append(
+            "noselect is set, so the delay above stays off the pasted line. "
+            "The offset is what keeps the PPS lock inside its limit."
+        )
+    elif (
+        result["delay"] is not None
+        and result["half_ms"] == 1
+        and result["levels"]
+        and next(
+            level["level"]
+            for level in result["levels"]
+            if level["pct"] == result_cover(result)
+        )
+        < 0.001
+    ):
+        notes.append(
+            "The filtered residual is under 1 ms. delay uses the 1 ms floor. "
+            "A 1 ns delay would let this source win a quiet stretch against NTP."
+        )
     if result["levels"]:
         by_pct = {level["pct"]: level for level in result["levels"]}
         if 99 in by_pct and 100 in by_pct and result_cover(result) < 100:
@@ -722,12 +1124,13 @@ def _notes(result, context):
             widest = by_pct[100]
             if widest["level"] > p99["level"] + 0.002:
                 notes.append(
-                    f"The largest filtered residual is {fmt_ms(widest['level'])} "
-                    f"(p99 is {fmt_ms(p99['level'])}). Covering the largest "
+                    f"The largest filtered residual is {fmt_small(widest['level'])} "
+                    f"(p99 is {fmt_small(p99['level'])}). Covering the largest "
                     f"needs delay {fmt_delay(widest['delay'])}."
                 )
     if (
-        result["filt_n"]
+        result.get("cover") is not None
+        and result["filt_n"]
         and result_cover(result) < 100
         and percentile_rank(result["filt_n"], result_cover(result)) >= result["filt_n"]
     ):
@@ -737,67 +1140,140 @@ def _notes(result, context):
             "in the window."
         )
     if result["status"] == "preliminary":
+        span, raw_n, filt_n = _window_counts(result)
         unmet = []
-        if result["span"] < context["min_span"]:
+        if span < context["min_span"]:
             unmet.append(
-                f"clean span is {fmt_dur(result['span'])} "
+                f"clean span is {fmt_dur(span)} "
                 f"and the bar for a finished estimate is {fmt_dur(context['min_span'])}"
             )
-        if result["raw_n"] < context["min_samples"]:
+        if raw_n < context["min_samples"]:
+            unmet.append(f"raw samples are {raw_n} and the bar is {context['min_samples']}")
+        if filt_n < context["min_filtered"]:
             unmet.append(
-                f"raw samples are {result['raw_n']} "
-                f"and the bar is {context['min_samples']}"
-            )
-        if result["filt_n"] < context["min_filtered"]:
-            unmet.append(
-                f"filtered samples are {result['filt_n']} "
-                f"and the bar is {context['min_filtered']}"
+                f"filtered samples are {filt_n} and the bar is {context['min_filtered']}"
             )
         detail = "; ".join(unmet) if unmet else "the window is still short"
         notes.append(f"Preview only. {detail[0].upper() + detail[1:]}.")
     return notes
 
 
+def _pair_note(result, info):
+    pair = result.get("pair")
+    if not pair:
+        return None
+    text = (
+        f"{pair['n']} raw samples share a timestamp with {pair['refid']}. "
+        f"The median raw difference is {fmt_small(pair['median'])}."
+    )
+    configured = None
+    for line in info.get("lines", []):
+        configured = option_value(line, "offset")
+        if configured is not None:
+            break
+    if configured is not None and abs(pair["median"]) < 0.001 and abs(configured) >= 0.001:
+        text += (
+            " The paired samples already agree. "
+            f"The configured offset of {fmt_offset(configured)} s is an extra shift."
+        )
+    return text
+
+
+def _lock_note(result, context):
+    lockers = context.get("locks", {}).get(result["refid"], [])
+    if not lockers or result["offset"] is None:
+        return None
+    info = _ref_info(context, result["refid"])
+    precision = info.get("precision")
+    if precision is None:
+        precision = result.get("disp_median")
+    if precision is None:
+        return None
+    pps_prec = 0.0
+    for locker in lockers:
+        pps_prec = max(pps_prec, _ref_info(context, locker).get("precision") or 0.0)
+    # The lock compares the coarse sample chrony stored, which is the cooked
+    # offset, with the pulse. That is raw plus the offset option.
+    log_offset = result["log_offset"] if result["log_offset"] is not None else 0.0
+    cooked_now = result["raw_median"] + log_offset
+    cooked_next = result["raw_median"] + result["offset"]
+    now = abs(cooked_now) + precision + pps_prec
+    suggested = abs(cooked_next) + precision + pps_prec
+    names = ", ".join(lockers)
+    text = (
+        f"{names} locks to {result['refid']}. Chrony 4.1 and later keeps a pulse "
+        f"when the coarse cooked offset and the dispersions add up to less than "
+        f"{PPS_LOCK_LIMIT:.1f} s. "
+        f"The median cooked offset is {fmt_small(cooked_now)}. "
+        f"With precision {fmt_small(precision)} that uses {now:.3f} s, "
+        f"leaving {PPS_LOCK_LIMIT - now:.3f} s. "
+        f"The recommended offset brings the cooked offset to {fmt_small(cooked_next)}, "
+        f"which uses {suggested:.3f} s, leaving {PPS_LOCK_LIMIT - suggested:.3f} s."
+    )
+    if PPS_LOCK_LIMIT - suggested < 0.05:
+        text += (
+            " That margin is under 50 ms. Lowering precision toward the measured "
+            "residual frees lock budget. The pasted line leaves precision as it is."
+        )
+    return text
+
+
+def _pps_offset_moves(result, info):
+    lines = info.get("lines", [])
+    if lines:
+        return any(_line_would_change(line, result["offset"], None) for line in lines)
+    return abs(result["offset"]) >= 0.0005
+
+
 def _print_configured(refid, conf_lines, offset, delay, ready):
     lines = conf_lines.get(refid, [])
     if not lines:
-        if offset is not None and delay is not None:
-            tag = "suggested" if ready else "preview"
-            print(
-                f"  {tag}: refclock <driver> <param> refid {refid} "
-                f"offset {fmt_offset(offset)} delay {fmt_delay(delay)}"
-            )
+        if offset is None and delay is None:
+            return
+        tag = "suggested" if ready else "preview"
+        bits = [f"refid {refid}"]
+        if offset is not None:
+            bits.append(f"offset {fmt_offset(offset)}")
+        if delay is not None:
+            bits.append(f"delay {fmt_delay(delay)}")
+        print(f"  {tag}: refclock <driver> <param> " + " ".join(bits))
         return
     if len(lines) > 1:
         print(f"  {len(lines)} active refclock lines use refid {refid}")
     for line in lines:
         print(f"  configured: {line.strip()}")
-        if offset is None or delay is None:
+        if offset is None and delay is None:
             continue
-        suggested = suggest_line(line, offset, delay)
-        old_offset = option_value(line, "offset")
-        old_delay = option_value(line, "delay")
-        same = suggested.strip() == line.strip()
+        use_delay = paste_delay(line, delay)
+        suggested = suggest_line(line, offset, use_delay)
         tag = "suggested" if ready else "preview"
-        if same:
-            print(f"  {tag}: matches the configured line")
-        else:
-            print(f"  {tag}: {suggested.strip()}")
-            if old_offset is not None and abs(old_offset - offset) >= 0.0005:
+        if not _line_would_change(line, offset, use_delay):
+            print(f"  {tag}: no offset or delay change")
+            continue
+        print(f"  {tag}: {suggested.strip()}")
+        if offset is not None:
+            old_offset = option_value(line, "offset")
+            if old_offset is None:
+                old_offset = 0.0
+            if abs(old_offset - offset) >= 0.0005:
                 print(
                     f"  offset change {fmt_offset(old_offset)} -> {fmt_offset(offset)}"
                 )
-            if old_delay is not None and abs(old_delay - delay) >= 0.0005:
+        if use_delay is not None:
+            old_delay = option_value(line, "delay")
+            if old_delay is None:
+                print(f"  delay change unset -> {fmt_delay(use_delay)}")
+            elif abs(old_delay - use_delay) >= 0.0005:
                 print(
-                    f"  delay change {fmt_delay(old_delay)} -> {fmt_delay(delay)}"
+                    f"  delay change {fmt_delay(old_delay)} -> {fmt_delay(use_delay)}"
                 )
 
 
-def build_context(tracks, samples, timeline, args, ignored):
+def build_context(tracks, samples, timeline, args, ignored, facts, locks):
     stamps = [tr.t for tr in tracks] + [sample.t for sample in samples]
     log_end = max(stamps) if stamps else None
     log_start = min(stamps) if stamps else None
-    usable, root_delays = usable_ntp_seconds(
+    usable, usable_pps, root_delays = usable_reference_seconds(
         tracks, timeline, log_end or datetime.now(timezone.utc)
     )
     files = []
@@ -809,6 +1285,7 @@ def build_context(tracks, samples, timeline, args, ignored):
         "t1": log_end,
         "durations": selection_durations(tracks, log_end) if log_end else {},
         "usable": usable,
+        "usable_pps": usable_pps,
         "root_delay": statistics.median(root_delays) if root_delays else None,
         "warmups": timeline.startup,
         "ignored": ignored,
@@ -816,6 +1293,8 @@ def build_context(tracks, samples, timeline, args, ignored):
         "min_span": args.min_span,
         "min_samples": args.min_samples,
         "min_filtered": args.min_filtered,
+        "refinfo": facts,
+        "locks": locks,
     }
 
 
@@ -827,7 +1306,7 @@ def wanted_refids(samples, args):
             seen.add(sample.refid)
             present.append(sample.refid)
     explicit = set(args.refid) if args.refid else None
-    chosen = [refid for refid in present if is_wanted(refid, explicit, args.include_pps)]
+    chosen = [refid for refid in present if is_wanted(refid, explicit)]
     chosen.sort(key=_refid_key)
     ignored = [refid for refid in present if refid not in chosen]
     missing = []
@@ -853,22 +1332,42 @@ def run(args):
     if missing:
         sys.exit("refid not in the refclock log: " + ", ".join(missing))
     if not chosen:
-        extra = ""
-        if any(refid.upper().startswith("PPS") for refid in ignored):
-            extra = " Pass --include-pps to include PPS refids."
-        sys.exit("no GPS refids in the refclock log." + extra)
+        sys.exit("no refids in the refclock log")
 
-    timeline = Timeline(tracks, args.startup, args.settle, args.max_offset)
-    grouped = {refid: [] for refid in chosen}
+    conf_path = args.chrony_conf
+    conf_lines = load_refclock_lines(conf_path) if conf_path else {}
+    present = []
+    seen = set()
     for sample in samples:
-        if sample.refid in grouped:
-            grouped[sample.refid].append(sample)
+        if sample.refid not in seen:
+            seen.add(sample.refid)
+            present.append(sample.refid)
+    pps_refs, facts, locks = ref_facts(conf_lines, present)
+    timeline = Timeline(tracks, args.startup, args.settle, args.max_offset, pps_refs)
+    grouped = {}
+    for sample in samples:
+        grouped.setdefault(sample.refid, []).append(sample)
     results = [
         analyze_refid(refid, grouped[refid], timeline, args) for refid in chosen
     ]
-    conf_path = args.chrony_conf
-    conf_lines = load_refclock_lines(conf_path) if conf_path else {}
-    context = build_context(tracks, samples, timeline, args, ignored)
+    for result in results:
+        if result["is_pps"]:
+            continue
+        partners = locks.get(result["refid"]) or [
+            refid for refid in present if refid in pps_refs
+        ]
+        for partner in partners:
+            if partner not in grouped:
+                continue
+            deltas = pair_raw_deltas(grouped[result["refid"]], grouped[partner])
+            if len(deltas) >= 20:
+                result["pair"] = {
+                    "refid": partner,
+                    "n": len(deltas),
+                    "median": statistics.median(deltas),
+                }
+                break
+    context = build_context(tracks, samples, timeline, args, ignored, facts, locks)
     print_report(context, results, args, conf_lines)
     if args.strict and any(result["status"] != "ok" for result in results):
         return 2
@@ -889,16 +1388,20 @@ def parse_cover(text):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Recommend chrony offset and delay for USB GPS refclocks.",
+        description="Recommend chrony offset and delay for GPS and PPS refclocks.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
             "  ./chrony-gps.py\n"
             "  ./chrony-gps.py --startup 0 --min-span 0\n"
             "  ./chrony-gps.py --cover max --refid GPS2\n"
+            "  ./chrony-gps.py --refid NMEA\n"
             "\n"
-            "A sample counts while an NTP server is selected. Time when a GPS\n"
-            "refclock itself is the selected source is left out.\n"
+            "A sample counts while an NTP server is selected, or while a PPS\n"
+            "refclock is selected and the sample is from a different refid.\n"
+            "Samples of the selected PPS refclock are the servo residual.\n"
+            "Every refid in the log is reported. --include-pps is accepted\n"
+            "so older commands keep working.\n"
         ),
     )
     parser.add_argument(
@@ -923,7 +1426,10 @@ def parse_args(argv):
         "--settle",
         type=float,
         default=90.0,
-        help="seconds to skip after a refclock stops being the selected source (default 90)",
+        help=(
+            "seconds to skip after a refclock hands the clock back to NTP, "
+            "and after a PPS refclock becomes the selected source (default 90)"
+        ),
     )
     parser.add_argument(
         "--max-offset",
@@ -958,12 +1464,12 @@ def parse_args(argv):
     parser.add_argument(
         "--refid",
         action="append",
-        help="limit the report to this refid (repeatable). Default is every GPS* refid",
+        help="limit the report to this refid (repeatable). Default is every refid in the log",
     )
     parser.add_argument(
         "--include-pps",
         action="store_true",
-        help="also report PPS* refids",
+        help="accepted for compatibility; PPS refids are included by default",
     )
     parser.add_argument(
         "--include-rotated",

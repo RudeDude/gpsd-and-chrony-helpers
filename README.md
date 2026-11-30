@@ -66,16 +66,22 @@ The cache contains latitude, longitude, and height. `.gitignore` ignores `*-cach
 
 ### `chrony-gps.py`
 
-Read chrony's `refclocks.log` and `tracking.log` and recommend a refclock `offset` and `delay` for each `GPS*` refid. When it can read `chrony.conf`, the last lines of the report are the active `refclock` lines with those two values filled in, and nothing else on the line, so they can be pasted into the config. The script never writes the file.
+Read chrony's `refclocks.log` and `tracking.log` and recommend a refclock `offset` and `delay` for each refid in the log. A GPS named `NMEA` is included. PPS refids are included. When it can read `chrony.conf`, the last lines of the report are the active `refclock` lines whose `offset` or `delay` would change, and nothing else on the line, so they can be pasted into the config. The script never writes the file.
 
 A refclock sample counts while all of these are true:
 
-- an NTP server is the selected source
-- the tracking offset is under 1 ms, so the local clock already matches NTP
+- an NTP server is the selected source, or a PPS refclock is the selected source and the sample belongs to a different refid
+- the tracking offset is under 1 ms, so the local clock already matches that reference
 - the sample is past the warmup after a chronyd start (default 15 minutes, seen as tracking ref `0.0.0.0`)
-- the sample is past the settle time after a refclock stops being the selected source (default 90 seconds)
+- the sample is past the settle time after the selected reference changes (default 90 seconds). That covers a refclock handing the clock back to NTP, and a PPS refclock taking over while the clock is still slewing
 
-Samples from an earlier `offset` setting in the same log are dropped when cooked-minus-raw steps by more than 2 ms. The recommended offset is the negation of the median raw sample in the latest regime, rounded to 0.1 ms. `delay / 2` is the +/- bar chrony uses when it picks a source. It is the chosen percentile of the filtered residuals after the new offset, rounded up to the next millisecond. The default percentile is 99. `poll`, `filter`, `precision`, and `maxdispersion` are left unchanged.
+Samples of a PPS refclock taken while that PPS refclock is selected are the servo residual. The report shows that residual. It does not turn the residual into an `offset`, and it leaves the PPS `delay` alone. A PPS `offset` is recommended only when another reference, usually NTP, shows a bias of at least 0.1 ms.
+
+Samples from an earlier `offset` setting in the same log are dropped when cooked-minus-raw steps by more than 2 ms. The recommended offset is the negation of the median raw sample in the latest regime, rounded to 0.1 ms. `delay / 2` is the +/- bar chrony uses when it picks a source. It is the chosen percentile of the filtered residuals after the new offset, rounded up to the next millisecond. The default percentile is 99. That millisecond floor is for a coarse GPS source. `poll`, `filter`, `precision`, and `maxdispersion` are left unchanged.
+
+When a PPS refclock uses `lock` to a coarse refclock, the coarse section reports the lock margin. Chrony 4.1 and later keeps the pulse when the coarse offset and the dispersions add up to less than 0.4 seconds. The margin uses the configured `offset` and `precision`.
+
+A `noselect` line that has no `delay` keeps it that way. The report still prints the selection bar. `noselect` already keeps that source out of selection, and the PPS lock uses the offset and the dispersion.
 
 ```bash
 ./chrony-gps.py
@@ -88,14 +94,14 @@ Samples from an earlier `offset` setting in the same log are dropped when cooked
 | `--log-dir` | Directory with `refclocks.log` and `tracking.log` | `/var/log/chrony` |
 | `--chrony-conf` | Read-only source for the printed `refclock` line | `/etc/chrony/chrony.conf` |
 | `--startup` | Seconds to skip after each chronyd start | `900` |
-| `--settle` | Seconds to skip after a refclock hands the clock back to NTP | `90` |
+| `--settle` | Seconds to skip after the selected reference changes | `90` |
 | `--max-offset` | Skip samples while the tracking offset is at least this many seconds | `0.001` |
 | `--cover` | Percentile of the filtered residual that `delay / 2` must cover, or `max` | `99` |
 | `--min-span` | Clean-window seconds required before status is `ok` | `7200` |
 | `--min-samples` | Clean raw samples required before status is `ok` | `100` |
 | `--min-filtered` | Clean filtered samples required before status is `ok` | `20` |
-| `--refid` | Limit the report to this refid; repeat for more than one | every `GPS*` refid |
-| `--include-pps` | Also report `PPS*` refids | off |
+| `--refid` | Limit the report to this refid; repeat for more than one | every refid in the log |
+| `--include-pps` | Accepted so older commands keep working. PPS refids are included either way | off |
 | `--include-rotated` | Also read `refclocks.log.N` and `tracking.log.N` | off |
 | `--strict` | Exit 2 unless every reported refid has status `ok` | off |
 
